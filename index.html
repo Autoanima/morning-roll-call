@@ -2726,6 +2726,30 @@ async function init(){
 
 // 左上角標題連點:5 下 = 從 ClassroomAPP 帶入當天的假;10 下 = 設定雲端網址與導師密碼。
 // 沒設定過、或名單完全對不上時,什麼都不顯示。網址與密碼只存在這台裝置。
+
+// ClassroomAPP 座位代號：欄-列，列從黑板往後數；四角各少一張桌子。
+function classroomSeatLayout(seats, roster, board){
+  const lengths = [5,5,6,6,6,6,5,5], cells = Array(48).fill('');
+  lengths.forEach((n,c)=>{ for(let r=n;r<6;r++) cells[r*8+c]='x'; });
+  const used = new Set(), problems = [];
+  let count = 0;
+  for(const [id, key] of Object.entries(seats || {})){
+    const pos = /^(\d+)-(\d+)$/.exec(id);
+    const person = /^(.*)(\d\d)(\D+)$/.exec(String(key));
+    if(!pos || !person){ problems.push(id + '：資料格式不符'); continue; }
+    const c = Number(pos[1])-1, r = Number(pos[2])-1;
+    if(c<0 || c>=8 || r<0 || r>=lengths[c]){ problems.push(id + '：座位超出教室範圍'); continue; }
+    const hits = roster.filter(s=>Number(s.no)===Number(person[2]) && String(s.name).trim()===person[3].trim());
+    if(hits.length!==1){ problems.push(person[2]+person[3]+'：座號與姓名無法唯一對應'); continue; }
+    const sk = statusKey(hits[0].class, hits[0].no);
+    if(used.has(sk)){ problems.push(person[2]+person[3]+'：重複座位'); continue; }
+    used.add(sk); cells[r*8+c]=sk; count++;
+  }
+  if(problems.length) throw new Error('尚未套用。請先確認名單：\n'+problems.join('\n'));
+  if(!count) throw new Error('雲端尚未儲存座位表，請先到 ClassroomAPP 儲存座位。');
+  return {count, config:{enabled:true, cols:8, rows:6, board:board==='bottom'?'bottom':'top', cells}};
+}
+
 (function setupLeaveImport(){
   const logo = document.querySelector('header .title-logo');
   if(!logo) return;
@@ -2761,6 +2785,8 @@ async function init(){
     box.innerHTML = '<div style="background:#fff;border-radius:14px;padding:18px;width:100%;max-width:360px;font-size:14px;">'
       + '<div style="margin-bottom:6px;">雲端網址</div><input id="craUrl" style="width:100%;box-sizing:border-box;padding:8px;margin-bottom:10px;">'
       + '<div style="margin-bottom:6px;">開發者專用（商一甲APP導師密碼）</div><input id="craPw" type="password" style="width:100%;box-sizing:border-box;padding:8px;margin-bottom:14px;">'
+      + '<button id="craSeats" class="btn-secondary" style="width:100%;margin-bottom:10px;">管理者：匯入 ClassroomAPP 最新座位表</button>'
+      + '<p id="craSeatResult" style="white-space:pre-line;font-size:13px;" role="status"></p>'
       + '<div style="display:flex;gap:8px;justify-content:flex-end;">'
       + '<button id="craClear" class="btn-secondary">清除</button><button id="craCancel" class="btn-secondary">取消</button><button id="craSave" class="btn-secondary">儲存</button></div></div>';
     document.body.appendChild(box);
@@ -2768,6 +2794,39 @@ async function init(){
     box.querySelector('#craPw').value = link.token || '';
     const close = ()=>box.remove();
     box.querySelector('#craCancel').onclick = close;
+    box.querySelector('#craSeats').onclick = async ()=>{
+      const btn = box.querySelector('#craSeats'), result = box.querySelector('#craSeatResult');
+      const url = box.querySelector('#craUrl').value.trim(), token = box.querySelector('#craPw').value.trim();
+      if(!url || !token){ result.textContent = '請先填寫雲端網址及導師密碼。'; return; }
+      btn.disabled = true;
+      result.textContent = '正在驗證導師身分並讀取雲端座位表…';
+      try{
+        const data = await call({url, token}, 'getSeats');
+        // defaults 只會回傳給通過導師密碼驗證的使用者。
+        if(!Object.prototype.hasOwnProperty.call(data, 'defaults')) throw new Error('只有管理者（導師）可以匯入座位表。');
+        const layout = classroomSeatLayout(data.seats, rosterRaw, seatCfg.board);
+        result.textContent = `已比對 ${layout.count} 位同學，8 欄 × 6 列。`;
+        box.style.zIndex = '199';
+        const confirmed = await showConfirm(`要套用最新座位表（${layout.count} 位）嗎？會取代目前座位配置，今天的點名紀錄會保留。`);
+        box.style.zIndex = '9999';
+        if(!confirmed) return;
+        if(!box.isConnected) return;
+        seatCfg = layout.config;
+        seatDraft = JSON.parse(JSON.stringify(seatCfg));
+        lsSet('seat-layout', JSON.stringify(seatCfg));
+        lsSet(KEY, JSON.stringify({url, token}));
+        seatStage = true; focusKeys = null;
+        if($('settingsOverlay').classList.contains('open')){
+          $('seatEnable').checked = true;
+          renderSeatEditor();
+        }
+        renderAttendance();
+        close();
+        toast(`已匯入最新座位表：${layout.count} 位同學。`);
+      }catch(e){ result.textContent = '匯入失敗：' + e.message; }
+      finally{ btn.disabled = false; }
+    };
+
     box.querySelector('#craClear').onclick = ()=>{ try{ localStorage.removeItem(STORAGE_PREFIX + KEY); }catch(e){} close(); };
     box.querySelector('#craSave').onclick = ()=>{
       const url = box.querySelector('#craUrl').value.trim(), token = box.querySelector('#craPw').value.trim();
